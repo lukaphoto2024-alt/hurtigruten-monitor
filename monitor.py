@@ -494,7 +494,8 @@ def main():
         sys.exit(0 if ok else 1)
 
     if mode == "selftest":
-        day = (dt.date.today() + dt.timedelta(days=60)).isoformat()
+        arg = sys.argv[2] if len(sys.argv) > 2 else ""
+        day = arg if arg[:2] == "20" else (dt.date.today() + dt.timedelta(days=60)).isoformat()
         sample = {"id": "SELFTEST", "routes": [{"from": "TOS", "to": "SVJ"}], "dates": [day],
                   "adults": 2, "categories": DEFAULT_CATEGORIES}
         f = Fetcher()
