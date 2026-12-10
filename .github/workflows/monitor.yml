@@ -10,7 +10,7 @@ on:
         description: "check = 正常查询；test-notify = 发测试提醒；list = 列出客户；selftest = 检查官网接口"
         default: check
       target:
-        description: "test-notify 时填客户编号（如 C001）或 admin"
+        description: "test-notify 时填客户编号（如 C001）或 admin；selftest 时可填日期（如 2027-02-07）"
         default: admin
 
 permissions:
@@ -53,7 +53,6 @@ jobs:
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           USE_BROWSER: ${{ vars.USE_BROWSER }}
           JITTER_MAX_SECONDS: ${{ github.event_name == 'schedule' && '90' || '0' }}
-          SELFTEST_RAW: "1"
           MODE: ${{ github.event.inputs.mode || 'check' }}
           TARGET: ${{ github.event.inputs.target || 'admin' }}
         run: python monitor.py "$MODE" "$TARGET"

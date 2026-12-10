@@ -15,7 +15,7 @@
   python monitor.py test-notify C001   给某个客户的所有渠道发一条测试提醒
   python monitor.py test-notify admin  给管理员渠道发一条测试提醒
   python monitor.py list               列出客户（只打印编号和行程，不打印联系方式）
-  python monitor.py selftest           用一个内置示例行程查一次官网，确认接口还能用（不发任何提醒）
+  python monitor.py selftest [日期]    用一个内置示例行程查一次官网，确认接口还能用（不发任何提醒）
 """
 import base64
 import datetime as dt
@@ -499,9 +499,6 @@ def main():
         sample = {"id": "SELFTEST", "routes": [{"from": "TOS", "to": "SVJ"}], "dates": [day],
                   "adults": 2, "categories": DEFAULT_CATEGORIES}
         f = Fetcher()
-        if os.environ.get("SELFTEST_RAW"):
-            raw = f.post(build_body("TOS", "SVJ", 2, False, dt.date.fromisoformat(day), dt.date.fromisoformat(day)))
-            log(f"原始返回：{type(raw).__name__} {json.dumps(raw, ensure_ascii=False)[:3000]}")
         try:
             voyages = fetch_all(f, [sample])
             hits = hits_for(sample, voyages)
