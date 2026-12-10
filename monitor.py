@@ -15,6 +15,7 @@
   python monitor.py test-notify C001   给某个客户的所有渠道发一条测试提醒
   python monitor.py test-notify admin  给管理员渠道发一条测试提醒
   python monitor.py list               列出客户（只打印编号和行程，不打印联系方式）
+  python monitor.py selftest           用一个内置示例行程查一次官网，确认接口还能用（不发任何提醒）
 """
 import base64
 import datetime as dt
@@ -491,6 +492,20 @@ def main():
                             "这是一条测试消息。收到说明提醒渠道没问题，有票时会通过这里通知你。")
         log("测试消息已发送" if ok else f"测试失败：{errors}")
         sys.exit(0 if ok else 1)
+
+    if mode == "selftest":
+        day = (dt.date.today() + dt.timedelta(days=60)).isoformat()
+        sample = {"id": "SELFTEST", "routes": [{"from": "TOS", "to": "SVJ"}], "dates": [day],
+                  "adults": 2, "categories": DEFAULT_CATEGORIES}
+        f = Fetcher()
+        try:
+            hits = hits_for(sample, fetch_all(f, [sample]))
+        finally:
+            f.close()
+        log(f"接口正常：{route_name(sample['routes'][0])} {day} 请求 {f.requests_made} 次，可订 {len(hits)} 项")
+        for h in hits:
+            log(f"  {h['cat']} {h['time']} {h['price']} NOK")
+        return
 
     check(customers)
 

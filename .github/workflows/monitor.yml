@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check = 正常查询；test-notify = 发测试提醒；list = 列出客户"
+        description: "check = 正常查询；test-notify = 发测试提醒；list = 列出客户；selftest = 检查官网接口"
         default: check
       target:
         description: "test-notify 时填客户编号（如 C001）或 admin"
