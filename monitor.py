@@ -499,10 +499,12 @@ def main():
                   "adults": 2, "categories": DEFAULT_CATEGORIES}
         f = Fetcher()
         try:
-            hits = hits_for(sample, fetch_all(f, [sample]))
+            voyages = fetch_all(f, [sample])
+            hits = hits_for(sample, voyages)
         finally:
             f.close()
-        log(f"接口正常：{route_name(sample['routes'][0])} {day} 请求 {f.requests_made} 次，可订 {len(hits)} 项")
+        log(f"接口正常：{route_name(sample['routes'][0])} {day} 请求 {f.requests_made} 次，"
+            f"返回航次 {sum(len(v) for v in voyages.values())} 个，可订 {len(hits)} 项")
         for h in hits:
             log(f"  {h['cat']} {h['time']} {h['price']} NOK")
         return
