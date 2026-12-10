@@ -1,0 +1,24 @@
+{
+  "customers": [
+    {
+      "id": "C001",
+      "note": "小红书 @某某，2026-12-10 下单，49.9 元",
+      "routes": [
+        {"from": "TOS", "to": "SVJ"},
+        {"from": "TOS", "to": "BOO"}
+      ],
+      "dates": ["2027-02-07"],
+      "adults": 2,
+      "categories": ["PolarInside", "PolarOutside", "ArcticSuperior", "DECK"],
+      "notify": {
+        "email": ["customer@example.com"],
+        "serverchan": "SCTxxxxxxxxxxxxxxxx",
+        "pushplus": "",
+        "wecom": ""
+      },
+      "expires": "2027-02-07",
+      "max_alerts": 0,
+      "paused": false
+    }
+  ]
+}
