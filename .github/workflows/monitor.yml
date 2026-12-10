@@ -1,14 +1,17 @@
-name: Hurtigruten 舱位监控
+name: Hurtigruten 余票监控
 
-# 2026-11-25 已抢到票，定时监控已停用。要恢复，把下面两行取消注释即可。
+# 有客户时把下面两行取消注释即开启定时监控。没有客户时脚本会直接退出，几乎不耗时间。
 on:
   # schedule:
-  #   - cron: "*/10 * * * *"   # 每 10 分钟（GitHub 高峰期可能会晚几分钟）
+  #   - cron: "3-59/10 * * * *"   # 每 10 分钟，避开整点高峰（GitHub 高峰期可能会晚几分钟）
   workflow_dispatch:
     inputs:
       mode:
-        description: "check = 正常查询；test-mail = 只发一封测试邮件"
+        description: "check = 正常查询；test-notify = 发测试提醒；list = 列出客户；selftest = 检查官网接口"
         default: check
+      target:
+        description: "test-notify 时填客户编号（如 C001）或 admin；selftest 时可填日期（如 2027-02-07）"
+        default: admin
 
 permissions:
   contents: write
@@ -31,17 +34,42 @@ jobs:
       - name: Install browser (only used if the plain request is blocked)
         run: pip install playwright==1.48.0 && python -m playwright install --with-deps chromium
         if: ${{ vars.USE_BROWSER == 'true' }}
-      - name: Check availability
+
+      # 提醒记录存在 Actions 缓存里，不提交到公开仓库
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: Run monitor
         env:
+          CUSTOMERS_JSON: ${{ secrets.CUSTOMERS_JSON }}
+          ADMIN_NOTIFY: ${{ secrets.ADMIN_NOTIFY }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
-          MAIL_TO: ${{ secrets.MAIL_TO }}
-        run: python monitor.py ${{ github.event.inputs.mode || 'check' }}
+          USE_BROWSER: ${{ vars.USE_BROWSER }}
+          JITTER_MAX_SECONDS: ${{ github.event_name == 'schedule' && '90' || '0' }}
+          MODE: ${{ github.event.inputs.mode || 'check' }}
+          TARGET: ${{ github.event.inputs.target || 'admin' }}
+        run: python monitor.py "$MODE" "$TARGET"
+
       - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # 公开仓库 60 天没有提交，GitHub 会自动停掉定时任务。每天最多提交一次日期，保持仓库“活跃”。
+      - name: Keep alive
+        if: always() && github.event_name == 'schedule'
         run: |
+          date -u +%Y-%m-%d > heartbeat.txt
           git config user.name "monitor-bot"
           git config user.email "monitor-bot@users.noreply.github.com"
-          git add state.json 2>/dev/null || true
-          git diff --cached --quiet || (git commit -m "update state" && git push)
+          git add heartbeat.txt
+          git diff --cached --quiet || (git commit -m "heartbeat" && git push)
