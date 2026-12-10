@@ -53,6 +53,7 @@ jobs:
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           USE_BROWSER: ${{ vars.USE_BROWSER }}
           JITTER_MAX_SECONDS: ${{ github.event_name == 'schedule' && '90' || '0' }}
+          SELFTEST_RAW: "1"
           MODE: ${{ github.event.inputs.mode || 'check' }}
           TARGET: ${{ github.event.inputs.target || 'admin' }}
         run: python monitor.py "$MODE" "$TARGET"

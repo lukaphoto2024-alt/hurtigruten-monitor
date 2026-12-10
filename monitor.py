@@ -498,6 +498,9 @@ def main():
         sample = {"id": "SELFTEST", "routes": [{"from": "TOS", "to": "SVJ"}], "dates": [day],
                   "adults": 2, "categories": DEFAULT_CATEGORIES}
         f = Fetcher()
+        if os.environ.get("SELFTEST_RAW"):
+            raw = f.post(build_body("TOS", "SVJ", 2, False, dt.date.fromisoformat(day), dt.date.fromisoformat(day)))
+            log(f"原始返回：{type(raw).__name__} {json.dumps(raw, ensure_ascii=False)[:800]}")
         try:
             voyages = fetch_all(f, [sample])
             hits = hits_for(sample, voyages)
