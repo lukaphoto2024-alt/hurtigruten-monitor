@@ -25,7 +25,7 @@ from monitor import PORTS as _PORTS  # noqa: E402
 
 def _plain(name):
     t = name.strip().lower()
-    for a, b in (("ø", "o"), ("æ", "ae"), ("å", "a")):
+    for a, b in (("ø", "o"), ("oe", "o"), ("æ", "ae"), ("å", "a"), ("aa", "a")):
         t = t.replace(a, b)
     return t
 
@@ -34,10 +34,8 @@ def _plain(name):
 PORTS = {}
 for _code, (_no, _zh) in _PORTS.items():
     PORTS[_plain(_no)] = _code
-    PORTS[_plain(_no).replace("o", "oe")] = _code
     PORTS[_zh.split("（")[0]] = _code
     PORTS[_code.lower()] = _code
-    PORTS[_no.lower().replace("å", "aa").replace("ø", "o").replace("æ", "ae")] = _code
 PORTS["北角"] = "HVG"
 CATS = {"1": "PolarInside", "2": "PolarOutside", "3": "ArcticSuperior", "4": "ExpeditionSuite", "5": "DECK"}
 
