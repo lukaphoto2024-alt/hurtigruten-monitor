@@ -19,9 +19,26 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FILE = HERE / "customers.json"
-PORTS = {"tromsø": "TOS", "tromso": "TOS", "特罗姆瑟": "TOS",
-         "svolvær": "SVJ", "svolvaer": "SVJ", "斯沃尔维尔": "SVJ",
-         "bodø": "BOO", "bodo": "BOO", "博德": "BOO"}
+sys.path.insert(0, str(HERE))
+from monitor import PORTS as _PORTS  # noqa: E402
+
+
+def _plain(name):
+    t = name.strip().lower()
+    for a, b in (("ø", "o"), ("æ", "ae"), ("å", "a")):
+        t = t.replace(a, b)
+    return t
+
+
+# 港口名（挪威语、去掉特殊字母的写法、中文）→ 代码
+PORTS = {}
+for _code, (_no, _zh) in _PORTS.items():
+    PORTS[_plain(_no)] = _code
+    PORTS[_plain(_no).replace("o", "oe")] = _code
+    PORTS[_zh.split("（")[0]] = _code
+    PORTS[_code.lower()] = _code
+    PORTS[_no.lower().replace("å", "aa").replace("ø", "o").replace("æ", "ae")] = _code
+PORTS["北角"] = "HVG"
 CATS = {"1": "PolarInside", "2": "PolarOutside", "3": "ArcticSuperior", "4": "ExpeditionSuite", "5": "DECK"}
 
 
@@ -40,7 +57,10 @@ def ask(q, default=""):
 
 
 def port(name):
-    return PORTS.get(name.strip().lower(), name.strip().upper())
+    code = PORTS.get(_plain(name)) or PORTS.get(name.strip())
+    if not code:
+        sys.exit(f"不认识的港口：{name}。可用港口：" + "、".join(f"{v[1].split('（')[0]}({k})" for k, v in _PORTS.items()))
+    return code
 
 
 def add():
@@ -49,7 +69,7 @@ def add():
     cid = ask("客户编号", f"C{n:03d}")
     note = ask("备注（小红书昵称、订单号、金额，只你自己看）")
     routes = []
-    print("航线：每行一段，如 “Tromsø Svolvær” 或 “TOS SVJ”，空行结束")
+    print("航线：每行一段，起点和终点用空格隔开，中文/挪威语/代码都行，如 “特罗姆瑟 斯沃尔维尔”、“Tromso Svolvaer”、“TOS SVJ”，空行结束")
     while True:
         line = input("  航线：").strip()
         if not line:

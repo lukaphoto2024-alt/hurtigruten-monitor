@@ -51,8 +51,23 @@ CATEGORY_INFO = {
 }
 DEFAULT_CATEGORIES = ["PolarInside", "PolarOutside", "ArcticSuperior", "DECK"]
 
-# 已在官网接口实测过的港口代码；其他港口可直接写代码
-PORT_NAMES = {"TOS": "Tromsø", "SVJ": "Svolvær", "BOO": "Bodø"}
+# 海达路德沿海航线全部 35 个港口，按南→北顺序（代码取自官网港到港页面自己的港口列表，2026-12-10）
+# 代码: (挪威语名, 中文名)
+PORTS = {
+    "BGO": ("Bergen", "卑尔根"), "FRO": ("Florø", "弗洛勒"), "MAL": ("Måløy", "莫洛伊"),
+    "TVK": ("Torvik", "托尔维克"), "GEI": ("Geiranger", "盖朗厄尔（仅夏季）"), "AES": ("Ålesund", "奥勒松"),
+    "MOL": ("Molde", "莫尔德"), "KSU": ("Kristiansund", "克里斯蒂安松"), "TRD": ("Trondheim", "特隆赫姆"),
+    "RVK": ("Rørvik", "勒维克"), "BNN": ("Brønnøysund", "布伦讷于松"), "SSJ": ("Sandnessjøen", "桑德内斯舍恩"),
+    "NES": ("Nesna", "内斯纳"), "ORS": ("Ørnes", "厄尔内斯"), "BOO": ("Bodø", "博德"),
+    "STU": ("Stamsund", "斯坦松德（罗弗敦）"), "SVJ": ("Svolvær", "斯沃尔维尔（罗弗敦）"),
+    "SKN": ("Stokmarknes", "斯托克马克内斯"), "SRD": ("Sortland", "索特兰"), "RIN": ("Risøyhamn", "里索伊哈姆"),
+    "HRD": ("Harstad", "哈尔斯塔"), "FNS": ("Finnsnes", "芬斯内斯"), "TOS": ("Tromsø", "特罗姆瑟"),
+    "SRY": ("Skjervøy", "谢尔沃于"), "OKD": ("Øksfjord", "厄克斯峡湾"), "HFT": ("Hammerfest", "哈默菲斯特"),
+    "HVS": ("Havøysund", "哈沃于松"), "HVG": ("Honningsvåg", "霍宁斯沃格（北角）"), "KJD": ("Kjøllefjord", "谢勒峡湾"),
+    "MEH": ("Mehamn", "梅哈姆"), "BVG": ("Berlevåg", "贝勒沃格"), "BJF": ("Båtsfjord", "博茨峡湾"),
+    "VRD": ("Vardø", "瓦尔德"), "VDS": ("Vadsø", "瓦德瑟"), "KKN": ("Kirkenes", "希尔克内斯"),
+}
+PORT_NAMES = {k: v[0] for k, v in PORTS.items()}
 
 FAIL_ALERT_AFTER = int(os.environ.get("FAIL_ALERT_AFTER") or 3)   # 连续失败几次后告警
 FAIL_ALERT_EVERY = int(os.environ.get("FAIL_ALERT_EVERY") or 18)  # 之后每隔几次再提醒一次
@@ -494,9 +509,12 @@ def main():
         sys.exit(0 if ok else 1)
 
     if mode == "selftest":
-        arg = sys.argv[2] if len(sys.argv) > 2 else ""
-        day = arg if arg[:2] == "20" else (dt.date.today() + dt.timedelta(days=60)).isoformat()
-        sample = {"id": "SELFTEST", "routes": [{"from": "TOS", "to": "SVJ"}], "dates": [day],
+        # 参数可写：日期、航线（如 BGO-TRD）、或 航线@日期（如 BGO-TRD@2027-01-15）
+        arg = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] != "admin" else ""
+        route, _, day = arg.rpartition("@") if "@" in arg else (("", "", arg) if arg[:2] == "20" else (arg, "", ""))
+        day = day or (dt.date.today() + dt.timedelta(days=60)).isoformat()
+        frm, _, to = (route or "TOS-SVJ").upper().partition("-")
+        sample = {"id": "SELFTEST", "routes": [{"from": frm, "to": to}], "dates": [day],
                   "adults": 2, "categories": DEFAULT_CATEGORIES}
         f = Fetcher()
         try:
