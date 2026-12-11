@@ -1,6 +1,7 @@
-# Hurtigruten 余票监控（多客户版）
+# 挪威沿海邮轮余票监控（多客户版）
 
-每 10 分钟查一次 Hurtigruten 港到港航线，发现符合客户条件的舱位就通过邮件 / 微信提醒。
+每 10 分钟查一次 **Hurtigruten 海达路德** 和 **Havila 哈维拉** 的港到港航线，发现符合客户条件的舱位就通过邮件 / 微信提醒。
+两家走同一条 Bergen–Kirkenes 沿海航线、港口代码相同，客户可以只盯一家，也可以两家都盯。
 **只提醒，不自动下单，不保证一定能订到。**
 
 ## 客户资料放在哪
@@ -14,14 +15,30 @@
 |---|---|
 | `id` | 客户编号，日志里只显示这个，如 `C001` |
 | `note` | 备注（小红书昵称、订单号），只你自己看 |
+| `operators` | 盯哪家：`["hurtigruten"]`（默认，不写就是这个）、`["havila"]`、或 `["hurtigruten", "havila"]` |
 | `routes` | 航线，用港口代码，见下方港口表。`manage.py add` 里直接输入中文或挪威语港口名即可 |
 | `dates` | 出发日期（挪威当地日期，可多个） |
 | `adults` | 人数（同住一间），默认 2 |
-| `categories` | 要盯的舱型：`PolarInside` 内舱无窗、`PolarOutside` 外舱有窗、`ArcticSuperior` 高级外舱、`ExpeditionSuite` 套房、`DECK` 大厅座位 |
+| `categories` | 要盯的舱型：`PolarInside` 内舱无窗、`PolarOutside` 外舱有窗、`ArcticSuperior` 高级外舱、`ExpeditionSuite` 套房、`DECK` 大厅座位（两家通用，Havila 的对应关系见下表） |
+| `accessible` | 只对 Havila：`true` = 无障碍舱（Interior/Seaview Accessible）也提醒，默认不提醒 |
 | `notify` | 提醒渠道，填任意几个：`email`（列表）、`serverchan`（Server酱 SendKey）、`pushplus`（PushPlus token）、`wecom`（企业微信群机器人 key） |
 | `expires` | 服务截止日，过了自动停，默认最后一个出发日 |
 | `max_alerts` | 最多提醒几次，0 = 不限 |
 | `paused` | `true` = 暂停（客户已订到 / 退款） |
+
+## Havila 舱型怎么对应
+Havila 港到港实测（2026-12）只卖下面几种，按官网返回的价格档位自动归类：
+
+| Havila 舱型 | 归到 | 说明 |
+|---|---|---|
+| `DECK` Deck place | `DECK` | 甲板位，没有床，按人卖 |
+| `CHR` Relax Chairs | `DECK` | 躺椅，没有床，按人卖 |
+| `INT` Interior | `PolarInside` | 内舱无窗，最便宜的舱位 |
+| `SSD` Seaview Superior Double / `SSK` Seaview Superior King | `PolarOutside` | 海景有窗（港到港只卖这一档海景，就是最便宜的有窗舱） |
+| 名字带 Suite 的 | `ExpeditionSuite` | 套房 |
+| `INA` / `SSA`（Accessible） | 同上各档 | 无障碍舱，客户 `accessible: true` 才提醒 |
+
+甲板位/躺椅要剩余数量够所有人才算有票；舱位有一间就算。认不出的新舱型会在日志里打印“未识别的舱型”并跳过。
 
 ## 港口代码（海达路德沿海航线全部 35 港，南→北）
 | 代码 | 挪威语 | 中文 |
@@ -62,13 +79,14 @@
 | `VDS` | Vadsø | 瓦德瑟 |
 | `KKN` | Kirkenes | 希尔克内斯 |
 
-任意两个港口之间、南行北行都能监控。可以先用 Actions 的 `selftest` 模式试查，target 填 `BGO-TRD@2027-01-20`。
+Havila 用的是同一套代码（另有夏季的 `HJF` Hjørundfjorden，未收录）。任意两个港口之间、南行北行都能监控。
+可以先用 Actions 的 `selftest` 模式试查，target 填 `BGO-TRD@2027-01-20`；查 Havila 前面加 `havila:`，如 `havila:TOS-SVJ@2027-01-11`。
 
 ## 接单流程
 1. 让客户填问卷：航线、日期、人数、舱型偏好、提醒方式（推荐微信：让客户关注 Server酱 或 PushPlus 拿到 key 发给你）
 2. 本地运行 `python manage.py add`，按提示录入
 3. `python manage.py push` 上传到 GitHub Secret（需要先装 [GitHub CLI](https://cli.github.com) 并 `gh auth login`）
-4. Actions → Hurtigruten 余票监控 → Run workflow，mode 填 `test-notify`，target 填客户编号，确认客户收到测试消息
+4. Actions → 挪威邮轮余票监控 → Run workflow，mode 填 `test-notify`，target 填客户编号，确认客户收到测试消息
 5. 客户订到后：`python manage.py pause C001` 再 `push`
 
 ## 需要的 Secrets（Settings → Secrets and variables → Actions）
@@ -80,7 +98,8 @@
 | `ADMIN_NOTIFY` | 可选，你自己的告警渠道，格式同 `notify`，如 `{"serverchan":"SCT..."}`；不填就发到 `SMTP_USER` |
 
 ## 异常告警
-- 连续 3 次查询失败（官网改版、限流）→ 给管理员发告警，之后每 3 小时提醒一次，恢复后再通知
+- 两家分开查、分开计数：一家官网出问题不影响另一家的提醒
+- 某家连续 3 次查询失败（官网改版、限流）→ 给管理员发告警，之后每 3 小时提醒一次，恢复后再通知
 - 客户有票但所有渠道都发送失败 → 给管理员发告警，并在下一轮重试
 
 ## 对官网友好
@@ -90,5 +109,8 @@
 - 如果 GitHub 服务器被官网拦截，在 Variables 里加 `USE_BROWSER=true`，改用无头浏览器查询
 
 ## 工作原理
-调用官网搜索页自己用的接口 `POST /nellie-coastal-v2/api/availability`。
+- Hurtigruten：调用官网搜索页自己用的接口 `POST /nellie-coastal-v2/api/availability`。
+- Havila：官网 Port-to-port 页面的 Book 按钮会打开订票系统 `prod.havilavoyages.com/touchhvl/`，
+  监控调用它自己用的接口 `POST /touchhvl/rest/availability/pkgs`（不需要登录，价格按 NOK）。
+  和海达路德一样，只返回还有可售舱位的航次，整班满了就不出现。
 同一舱位只提醒一次，价格降了会再提醒。提醒记录存在 Actions 缓存里，不提交到仓库。

@@ -1,4 +1,4 @@
-name: Hurtigruten 余票监控
+name: 挪威邮轮余票监控
 
 # 有客户时把下面两行取消注释即开启定时监控。没有客户时脚本会直接退出，几乎不耗时间。
 on:
@@ -10,7 +10,7 @@ on:
         description: "check = 正常查询；test-notify = 发测试提醒；list = 列出客户；selftest = 检查官网接口"
         default: check
       target:
-        description: "test-notify 时填客户编号（如 C001）或 admin；selftest 时可填日期（如 2027-02-07）"
+        description: "test-notify 时填客户编号（如 C001）或 admin；selftest 时可填日期或航线（如 2027-02-07、BGO-TRD@2027-01-20、havila:TOS-SVJ@2027-01-11）"
         default: admin
 
 permissions:

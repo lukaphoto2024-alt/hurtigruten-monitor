@@ -74,11 +74,16 @@ def add():
             break
         a, b = line.split()[:2]
         routes.append({"from": port(a), "to": port(b)})
+    print("盯哪家：1 海达路德 Hurtigruten  2 哈维拉 Havila  3 两家都盯")
+    operators = {"1": ["hurtigruten"], "2": ["havila"], "3": ["hurtigruten", "havila"]}.get(ask("选择", "1"))
+    if not operators:
+        sys.exit("只能填 1、2 或 3")
     dates = [d.strip() for d in ask("出发日期（挪威当地，多个用逗号，如 2027-02-07,2027-02-08）").split(",") if d.strip()]
     for d in dates:
         dt.date.fromisoformat(d)
     adults = int(ask("人数（同住一间）", "2"))
     print("舱型：1 内舱无窗  2 外舱有窗  3 高级外舱  4 套房  5 大厅座位")
+    print("  （Havila：1=Interior 内舱，2=Seaview 海景舱，4=套房，5=甲板位/躺椅；3 对 Havila 无效）")
     cats = [CATS[x] for x in ask("要盯哪些（如 1235）", "1235") if x in CATS]
     notify = {
         "email": [e.strip() for e in ask("提醒邮箱（多个用逗号，可空）").split(",") if e.strip()],
@@ -90,8 +95,9 @@ def add():
     if not notify:
         sys.exit("至少要填一个提醒渠道")
     data["customers"].append({
-        "id": cid, "note": note, "routes": routes, "dates": sorted(dates), "adults": adults,
-        "categories": cats, "notify": notify, "expires": ask("服务截止日期", max(dates)),
+        "id": cid, "note": note, "operators": operators, "routes": routes, "dates": sorted(dates), "adults": adults,
+        "categories": cats, "accessible": ask("Havila 无障碍舱也提醒吗（y/n）", "n").lower() == "y",
+        "notify": notify, "expires": ask("服务截止日期", max(dates)),
         "max_alerts": int(ask("最多提醒几次（0=不限）", "0")), "paused": False,
     })
     save(data)
