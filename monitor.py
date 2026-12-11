@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Hurtigruten 港到港（havn til havn）余票监控，多客户版。
+"""挪威沿海邮轮港到港余票监控（Hurtigruten 海达路德 + Havila 哈维拉），多客户版。
 
 只查询、只发提醒，不会自动下单。
-接口：POST https://www.hurtigruten.com/nellie-coastal-v2/api/availability
-（官网 /nb-no/havn-til-havn 搜索页自己用的接口）
+接口：
+  Hurtigruten：POST https://www.hurtigruten.com/nellie-coastal-v2/api/availability
+               （官网 /nb-no/havn-til-havn 搜索页自己用的接口）
+  Havila：     POST https://prod.havilavoyages.com/touchhvl/rest/availability/pkgs
+               （官网 Port-to-port → Book 打开的订票系统自己用的接口）
+客户用 operators 字段选公司：["hurtigruten"]（默认）、["havila"] 或两家都盯。
 
 客户配置不放进仓库：
   - GitHub Actions 里从 Secret `CUSTOMERS_JSON` 读取（JSON 原文或 base64 均可）
@@ -15,7 +19,8 @@
   python monitor.py test-notify C001   给某个客户的所有渠道发一条测试提醒
   python monitor.py test-notify admin  给管理员渠道发一条测试提醒
   python monitor.py list               列出客户（只打印编号和行程，不打印联系方式）
-  python monitor.py selftest [日期]    用一个内置示例行程查一次官网，确认接口还能用（不发任何提醒）
+  python monitor.py selftest [参数]    用一个内置示例行程查一次官网，确认接口还能用（不发任何提醒）
+                                       参数如 2027-02-07、BGO-TRD@2027-01-20、havila:TOS-SVJ@2027-01-11
 """
 import base64
 import datetime as dt
@@ -50,6 +55,43 @@ CATEGORY_INFO = {
     "DECK": ("无舱位 / 大厅座位（deck space）", 4),
 }
 DEFAULT_CATEGORIES = ["PolarInside", "PolarOutside", "ArcticSuperior", "DECK"]
+
+# ---- Havila Voyages
+OPERATORS = {"hurtigruten": "海达路德 Hurtigruten", "havila": "哈维拉 Havila"}
+HAVILA_ORIGIN = "https://prod.havilavoyages.com"
+HAVILA_API = HAVILA_ORIGIN + "/touchhvl/rest/availability/pkgs?locale=en_GB"
+HAVILA_APP = HAVILA_ORIGIN + "/touchhvl/"
+HAVILA_BOOK_PAGE = "https://www.havilavoyages.com/en/port-to-port"
+HAVILA_AGENCY = 3809  # 官网订票页面自带的网站代理号
+HAVILA_SHIPS = {"CP": "Havila Capella", "CS": "Havila Castor", "PX": "Havila Pollux", "PS": "Havila Polaris"}
+# Havila 舱型 -> 和海达路德通用的档位（这样客户的 categories 两家通用）
+#   DECK 甲板位 / CHR 躺椅                         -> DECK（无舱位）
+#   PRICE LEVEL = INTERIOR（INT 等）               -> PolarInside（内舱无窗）
+#   PRICE LEVEL = SEA VIEW（SSD/SSK/SSA 等）       -> PolarOutside（海景有窗）
+#     港到港实测只卖 Seaview Superior 这一档海景舱，它就是 Havila 最便宜的有窗舱，所以归到“外舱有窗”
+#   描述含 Suite                                    -> ExpeditionSuite（套房）
+# 描述含 Accessible 的是无障碍舱，默认不提醒（客户 accessible: true 才算）。
+HAVILA_CAT_ZH = {
+    "DECK": "甲板位 Deck place（无床位，最便宜）",
+    "CHR": "躺椅 Relax Chairs（无床位）",
+}
+
+
+def havila_category(ctg_info, generic):
+    """把 Havila 的舱型换成通用档位，返回 (档位, 中文说明, 是否无障碍)；认不出返回 (None, ...)."""
+    code = ctg_info.get("code", "")
+    desc = ctg_info.get("description", code)
+    level = (generic.get("PRICE LEVEL") or {}).get("code", "").upper()
+    accessible = "accessible" in desc.lower()
+    if code in HAVILA_CAT_ZH:
+        return "DECK", HAVILA_CAT_ZH[code], False
+    if "suite" in desc.lower() or "SUITE" in level:
+        return "ExpeditionSuite", f"套房 {desc}（很贵）", accessible
+    if level == "INTERIOR":
+        return "PolarInside", f"内舱 {desc}（无窗，最便宜的舱位）", accessible
+    if level == "SEA VIEW":
+        return "PolarOutside", f"海景舱 {desc}（有窗）", accessible
+    return None, desc, accessible
 
 # 海达路德沿海航线全部 35 个港口，按南→北顺序（代码取自官网港到港页面自己的港口列表，2026-12-10）
 # 代码: (挪威语名, 中文名)
@@ -110,6 +152,10 @@ def load_customers():
             mask(v)
         c.setdefault("adults", 2)
         c.setdefault("categories", DEFAULT_CATEGORIES)
+        c["operators"] = c.get("operators") or ["hurtigruten"]
+        bad = [o for o in c["operators"] if o not in OPERATORS]
+        if bad:
+            raise ValueError(f"客户 {c.get('id')} 的 operators 写错了：{bad}，只能是 {list(OPERATORS)}")
         c["dates"] = sorted(c["dates"])
         c.setdefault("expires", c["dates"][-1])
     return customers
@@ -229,55 +275,194 @@ def local_time(iso):
     return t.strftime("%Y-%m-%d"), t.strftime("%H:%M")
 
 
-def fetch_all(fetcher, customers):
-    """把所有客户的需求合并：同一航线+人数+舱/大厅只查一次，日期取并集。"""
+class HavilaFetcher:
+    """Havila 订票系统（Versonix Seaware）的查询接口。不需要登录；被拦了同样可以改用无头浏览器。"""
+
+    def __init__(self):
+        self.s = requests.Session()
+        self.s.headers.update({
+            "User-Agent": UA, "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json; charset=utf-8",
+            "Origin": HAVILA_ORIGIN, "Referer": HAVILA_APP,
+            "Accept-Language": "en-GB,en;q=0.9",
+        })
+        self.browser_page = None
+        self._pw = None
+        self.requests_made = 0
+
+    @staticmethod
+    def body(frm, to, adults, first: dt.date, last: dt.date):
+        # 和官网订票页面发的请求一样（去掉了一堆全是 null 的旅客字段）；日期是挪威本地时间
+        guests = [{"guestIdVal": None, "seqNVal": i + 1, "customer": {}, "ageCategory": "ADULT"}
+                  for i in range(adults)]
+        return {
+            "dateFromVal": {"local": f"{first - dt.timedelta(days=1)}T00:00:00.000"},
+            "dateToVal": {"local": f"{last + dt.timedelta(days=1)}T00:00:00.000"},
+            "minAvlResultVal": "WTL", "minAvlResultCtgVal": "OK",
+            "portsFromVal": [frm], "portsToVal": [to],
+            "prodTypesVal": ["NORWEGIAN COAST"], "residency": "NO",
+            "resParams": {
+                "agencyIdVal": HAVILA_AGENCY, "currency": "NOK",
+                "customerCounts": {"adults": adults, "seniors": 0, "children": 0,
+                                   "infants": 0, "juniors": 0, "youths": 0},
+                "guestsVal": guests,
+            },
+        }
+
+    def post(self, body):
+        if self.requests_made:
+            time.sleep(random.uniform(1.5, 4.0))
+        self.requests_made += 1
+        if self.browser_page is None:
+            try:
+                r = self.s.post(HAVILA_API, json=body, timeout=30)
+                if r.status_code == 200:
+                    return r.json()
+                if r.status_code == 429:
+                    raise RuntimeError("被 Havila 限流（HTTP 429），本轮停止")
+                log(f"[havila http] status {r.status_code}")
+            except requests.RequestException as e:
+                log(f"[havila http] {type(e).__name__}")
+            except ValueError:
+                log("[havila http] 返回的不是 JSON（可能被 Cloudflare 拦截）")
+            if os.environ.get("USE_BROWSER") != "true":
+                raise RuntimeError("Havila 普通请求失败；如持续出现，在仓库 Variables 里加 USE_BROWSER=true")
+            self._open_browser()
+        return self.browser_page.evaluate(
+            """async ([url, b]) => {
+                const r = await fetch(url, {method: 'POST',
+                    headers: {'Content-Type': 'application/json; charset=utf-8'}, body: JSON.stringify(b)});
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                return await r.json();
+            }""", [HAVILA_API, body])
+
+    def _open_browser(self):
+        from playwright.sync_api import sync_playwright
+        self._pw = sync_playwright().start()
+        browser = self._pw.chromium.launch()
+        page = browser.new_page(user_agent=UA, locale="en-GB")
+        page.goto(HAVILA_APP, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(5000)
+        self.browser_page = page
+
+    def search(self, frm, to, adults, first, last):
+        """返回统一格式的航次列表：[{date, time, arrive, ship, cats:[{cat, code, label, accessible, count, price}]}]"""
+        out = []
+        for p in self.post(self.body(frm, to, adults, first, last)):
+            if p.get("locFrom") != frm or p.get("locTo") != to:
+                continue
+            start = p["startDateVal"]["local"]  # 挪威本地时间，如 2027-01-11T01:30
+            end = p["endDateVal"]["local"]
+            cats = []
+            for c in p.get("ctgsVal", []):
+                info = c.get("ctgInfo", {})
+                if c.get("avlResultVal") != "OK" or not c.get("count"):
+                    continue
+                # 甲板位/躺椅是按人卖的，要够所有人；舱位一间就够
+                if info.get("capacityVal", 1) < 2 and c["count"] < adults:
+                    continue
+                cat, label, accessible = havila_category(info, c.get("genericCategoriesVal") or {})
+                if cat is None:
+                    log(f"[havila] 未识别的舱型 {info.get('code')} {info.get('description')}，已跳过")
+                    continue
+                cats.append({"cat": cat, "code": info.get("code"), "label": label, "accessible": accessible,
+                             "count": c["count"], "price": c.get("perPersonPrice"), "currency": c.get("currency")})
+            out.append({"date": start[:10], "time": start[11:16], "arrive": f"{end[:10]} {end[11:16]}",
+                        "ship": HAVILA_SHIPS.get(p.get("ship"), p.get("ship", "")), "cats": cats})
+        return out
+
+    def close(self):
+        if self._pw:
+            self._pw.stop()
+
+
+def _date_chunks(dates):
+    """日期跨度太大就分段查，单次请求不超过 31 天。"""
+    ds = sorted(dt.date.fromisoformat(d) for d in dates)
+    start = ds[0]
+    while start <= ds[-1]:
+        end = min(ds[-1], start + dt.timedelta(days=30))
+        if any(start <= d <= end for d in ds):
+            yield start, end
+        start = end + dt.timedelta(days=1)
+
+
+def fetch_all(fetchers, customers):
+    """把所有客户的需求合并：同一公司+航线+人数(+舱/大厅)只查一次，日期取并集。
+    fetchers: {"hurtigruten": Fetcher(), "havila": HavilaFetcher()}"""
     groups = {}
     for c in customers:
         deck_wanted = "DECK" in c["categories"]
         cabin_wanted = any(cat != "DECK" for cat in c["categories"])
-        for r in c["routes"]:
-            for deck, wanted in ((False, cabin_wanted), (True, deck_wanted)):
-                if wanted:
-                    groups.setdefault((r["from"], r["to"], c["adults"], deck), set()).update(c["dates"])
+        for op in c["operators"]:
+            for r in c["routes"]:
+                if op == "havila":  # Havila 一次请求就返回舱位和甲板位
+                    groups.setdefault((op, r["from"], r["to"], c["adults"], False), set()).update(c["dates"])
+                    continue
+                for deck, wanted in ((False, cabin_wanted), (True, deck_wanted)):
+                    if wanted:
+                        groups.setdefault((op, r["from"], r["to"], c["adults"], deck), set()).update(c["dates"])
 
-    voyages = {}  # (from, to, adults, deck) -> list of voyages
-    for (frm, to, adults, deck), dates in groups.items():
-        ds = sorted(dt.date.fromisoformat(d) for d in dates)
-        # 日期跨度太大就分段查，单次请求不超过 31 天
-        result, start = [], ds[0]
-        while start <= ds[-1]:
-            end = min(ds[-1], start + dt.timedelta(days=30))
-            if any(start <= d <= end for d in ds):
-                result.extend(fetcher.post(build_body(frm, to, adults, deck, start, end)))
-            start = end + dt.timedelta(days=1)
-        voyages[(frm, to, adults, deck)] = result
+    voyages = {}  # (op, from, to, adults, deck) -> list of voyages
+    for (op, frm, to, adults, deck), dates in groups.items():
+        result = []
+        for start, end in _date_chunks(dates):
+            if op == "havila":
+                result.extend(fetchers[op].search(frm, to, adults, start, end))
+            else:
+                result.extend(fetchers[op].post(build_body(frm, to, adults, deck, start, end)))
+        voyages[(op, frm, to, adults, deck)] = result
     return voyages
 
 
 def hits_for(c, voyages):
     wanted_dates = set(c["dates"])
     wanted_cats = set(c["categories"])
+    multi = c.get("_multi", len(c["operators"]) > 1)
     hits = []
-    for r in c["routes"]:
-        for deck in (False, True):
-            for v in voyages.get((r["from"], r["to"], c["adults"], deck), []):
-                day, hhmm = local_time(v["departureDateTime"])
-                if day not in wanted_dates:
-                    continue
-                base = {"route": route_name(r), "date": day, "time": hhmm,
-                        "ship": v.get("shipName", ""), "arrive": " ".join(local_time(v["arrivalDateTime"]))}
-                if deck:
-                    if "DECK" in wanted_cats and v.get("price") is not None:
-                        hits.append({**base, "cat": "DECK", "price": v.get("price")})
-                else:
-                    for cp in v.get("categoryPrices", []):
-                        if cp.get("isAvailable") and cp["cabinCategory"] in wanted_cats:
-                            hits.append({**base, "cat": cp["cabinCategory"], "price": cp.get("price")})
+    for op in c["operators"]:
+        for r in c["routes"]:
+            name = route_name(r)
+            if op == "havila":
+                for v in voyages.get((op, r["from"], r["to"], c["adults"], False), []):
+                    if v["date"] not in wanted_dates:
+                        continue
+                    for cp in v["cats"]:
+                        if cp["cat"] not in wanted_cats or (cp["accessible"] and not c.get("accessible")):
+                            continue
+                        hits.append({"op": op, "route": name, "date": v["date"], "time": v["time"],
+                                     "ship": v["ship"], "arrive": v["arrive"], "cat": cp["cat"],
+                                     "code": cp["code"], "label": cp["label"], "price": cp["price"],
+                                     "left": cp["count"]})
+                continue
+            for deck in (False, True):
+                for v in voyages.get((op, r["from"], r["to"], c["adults"], deck), []):
+                    day, hhmm = local_time(v["departureDateTime"])
+                    if day not in wanted_dates:
+                        continue
+                    base = {"op": op, "route": name, "date": day, "time": hhmm,
+                            "ship": v.get("shipName", ""), "arrive": " ".join(local_time(v["arrivalDateTime"]))}
+                    if deck:
+                        if "DECK" in wanted_cats and v.get("price") is not None:
+                            hits.append({**base, "cat": "DECK", "price": v.get("price")})
+                    else:
+                        for cp in v.get("categoryPrices", []):
+                            if cp.get("isAvailable") and cp["cabinCategory"] in wanted_cats:
+                                hits.append({**base, "cat": cp["cabinCategory"], "price": cp.get("price")})
+    for h in hits:
+        if multi:  # 两家都盯时，在航线名前标出公司，免得客户搞混
+            h["route"] = f"{OPERATORS[h['op']].split()[0]} {h['route']}"
     hits.sort(key=lambda h: (CATEGORY_INFO.get(h["cat"], ("", 9))[1], h["price"] or 0, h["route"], h["date"]))
     return hits
 
 
+def _key_op(key):
+    return "havila" if key.startswith("havila|") else "hurtigruten"
+
+
 def hit_key(h):
+    if h.get("op") == "havila":
+        return f"havila|{h['route']}|{h['date']}|{h['time']}|{h['code']}"
     return f"{h['route']}|{h['date']}|{h['time']}|{h['cat']}"
 
 
@@ -376,19 +561,31 @@ def admin_channels():
 def describe(hits, adults):
     lines = []
     for h in hits:
-        name = CATEGORY_INFO.get(h["cat"], (h["cat"],))[0]
+        name = h.get("label") or CATEGORY_INFO.get(h["cat"], (h["cat"],))[0]
+        left = f"，剩 {h['left']}{'+' if h['left'] >= 6 else ''} 个" if h.get("left") else ""
         lines.append(f"• 【{h['route']}】{name}\n  {h['date']} {h['time']} 出发 → {h['arrive']} 到达"
-                     f"（{h['ship']}）\n  价格：{h['price']} NOK / 人（{adults} 人）")
+                     f"（{h['ship']}）\n  价格：{h['price']} NOK / 人（{adults} 人{left}）")
     return "\n\n".join(lines)
+
+
+BOOKING_HELP = {
+    "hurtigruten": ("海达路德 Hurtigruten 官网：" + SEARCH_PAGE,
+                    "选好航次后，下一步选舱时可以看床型（上下铺 / 双床）。"),
+    "havila": ("哈维拉 Havila 官网（点 Book port-to-port）：" + HAVILA_BOOK_PAGE,
+               "Havila 甲板位/躺椅没有床，只适合白天短途；过夜建议订舱位。"),
+}
 
 
 def alert_text(c, new):
     best = new[0]
-    short = CATEGORY_INFO.get(best["cat"], (best["cat"],))[0].split("（")[0]
+    short = (best.get("label") or CATEGORY_INFO.get(best["cat"], (best["cat"],))[0]).split("（")[0]
     title = f"【有票】{best['route']} {best['date'][5:]} {short} {best['price']}NOK"
+    ops = [o for o in OPERATORS if any(h.get("op", "hurtigruten") == o for h in new)]
+    links = "\n".join(BOOKING_HELP[o][0] for o in ops)
+    tips = "".join(BOOKING_HELP[o][1] for o in ops)
     body = (f"监控到可订舱位（{c['adults']} 人）：\n\n" + describe(new, c["adults"]) +
-            "\n\n请尽快到官网下单（余票可能很快被订走）：\n" + SEARCH_PAGE +
-            "\n\n提示：选好航次后，下一步选舱时可以看床型（上下铺 / 双床）。"
+            "\n\n请尽快到官网下单（余票可能很快被订走）：\n" + links +
+            "\n\n提示：" + tips +
             "\n\n—— 本提醒由余票监控自动发送，只提醒不下单，不保证一定能订到。")
     return title, body
 
@@ -426,32 +623,44 @@ def check(customers):
     if jitter:
         time.sleep(random.uniform(0, jitter))
 
-    f = Fetcher()
-    try:
-        voyages = fetch_all(f, active)
-    except Exception as e:  # noqa: BLE001
-        state["fail_streak"] = state.get("fail_streak", 0) + 1
-        n = state["fail_streak"]
-        log(f"查询失败（连续第 {n} 次）：{e}")
-        if n == FAIL_ALERT_AFTER or (n > FAIL_ALERT_AFTER and (n - FAIL_ALERT_AFTER) % FAIL_ALERT_EVERY == 0):
-            notify("admin", admin_channels(), f"【监控异常】连续 {n} 次查询失败",
-                   f"最近一次错误：{e}\n\n可能是官网改版或限流。检查 GitHub Actions 日志。")
+    # 两家公司分开查、分开记失败次数：一家官网出问题不影响另一家的客户
+    voyages, failed = {}, set()
+    for op in OPERATORS:
+        users = [c for c in active if op in c["operators"]]
+        if not users:
+            continue
+        f = HavilaFetcher() if op == "havila" else Fetcher()
+        key = "fail_streak" if op == "hurtigruten" else f"fail_streak_{op}"
+        try:
+            voyages.update(fetch_all({op: f}, [{**c, "operators": [op]} for c in users]))
+        except Exception as e:  # noqa: BLE001
+            failed.add(op)
+            state[key] = state.get(key, 0) + 1
+            n = state[key]
+            log(f"[{op}] 查询失败（连续第 {n} 次）：{e}")
+            if n == FAIL_ALERT_AFTER or (n > FAIL_ALERT_AFTER and (n - FAIL_ALERT_AFTER) % FAIL_ALERT_EVERY == 0):
+                notify("admin", admin_channels(), f"【监控异常】{OPERATORS[op]} 连续 {n} 次查询失败",
+                       f"最近一次错误：{e}\n\n可能是官网改版或限流。检查 GitHub Actions 日志。")
+            continue
+        finally:
+            f.close()
+        log(f"[{op}] 本轮请求官网 {f.requests_made} 次")
+        if state.get(key, 0) >= FAIL_ALERT_AFTER:
+            notify("admin", admin_channels(), f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
+                   f"之前连续失败 {state[key]} 次，现已恢复。")
+        state[key] = 0
+    if failed and not voyages:
         save_state(state)
         sys.exit(1)
-    finally:
-        f.close()
-    log(f"本轮请求官网 {f.requests_made} 次")
-
-    if state.get("fail_streak", 0) >= FAIL_ALERT_AFTER:
-        notify("admin", admin_channels(), "【监控恢复】查询已恢复正常",
-               f"之前连续失败 {state['fail_streak']} 次，现已恢复。")
-    state["fail_streak"] = 0
     state["last_ok"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
     for c in active:
         cid = c["id"]
         st = cstate.setdefault(cid, {"seen": {}, "alerts": 0})
-        hits = hits_for(c, voyages)
+        ops = [o for o in c["operators"] if o not in failed]
+        if not ops:
+            continue
+        hits = hits_for({**c, "operators": ops, "_multi": len(c["operators"]) > 1}, voyages)
         prev = st["seen"]
         new = [h for h in hits if hit_key(h) not in prev or (h["price"] or 0) < (prev[hit_key(h)] or 0)]
         log(f"[{cid}] 可订 {len(hits)} 项，新出现 {len(new)} 项")
@@ -471,7 +680,9 @@ def check(customers):
                            "失败渠道：" + "; ".join(errors) + "\n\n" + body)
         # 没送达就不记为“已提醒”，下一轮重试
         if delivered:
-            st["seen"] = {hit_key(h): h["price"] for h in hits}
+            # 这轮查询失败的公司，保留它之前的记录，免得恢复后重复提醒
+            kept = {k: v for k, v in prev.items() if _key_op(k) in failed}
+            st["seen"] = {**kept, **{hit_key(h): h["price"] for h in hits}}
 
     # 清理已删除客户的状态
     ids = {c["id"] for c in customers}
@@ -479,6 +690,8 @@ def check(customers):
         if cid not in ids:
             del cstate[cid]
     save_state(state)
+    if failed:
+        sys.exit(1)  # 有一家查询失败：让 Actions 这次显示红色，方便发现
 
 
 def main():
@@ -490,7 +703,8 @@ def main():
         for c in customers:
             routes = "、".join(route_name(r) for r in c["routes"])
             status = "监控中" if is_active(c, today) else "已停"
-            log(f"{c['id']}  {status}  {routes}  {','.join(c['dates'])}  {c['adults']}人  "
+            ops = "+".join(OPERATORS[o].split()[0] for o in c["operators"])
+            log(f"{c['id']}  {status}  {ops}  {routes}  {','.join(c['dates'])}  {c['adults']}人  "
                 f"{'/'.join(c['categories'])}  渠道：{','.join(k for k, v in c.get('notify', {}).items() if v)}")
         return
 
@@ -509,23 +723,31 @@ def main():
         sys.exit(0 if ok else 1)
 
     if mode == "selftest":
-        # 参数可写：日期、航线（如 BGO-TRD）、或 航线@日期（如 BGO-TRD@2027-01-15）
+        # 参数可写：日期、航线（如 BGO-TRD）、或 航线@日期（如 BGO-TRD@2027-01-15）；
+        # 前面加 havila: 查 Havila（如 havila:TOS-SVJ@2027-01-11）
         arg = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] != "admin" else ""
+        op = "hurtigruten"
+        if ":" in arg:
+            op, arg = arg.split(":", 1)
+            op = op.strip().lower()
+            if op not in OPERATORS:
+                sys.exit(f"不认识的公司 {op}，只能是 {list(OPERATORS)}")
         route, _, day = arg.rpartition("@") if "@" in arg else (("", "", arg) if arg[:2] == "20" else (arg, "", ""))
         day = day or (dt.date.today() + dt.timedelta(days=60)).isoformat()
         frm, _, to = (route or "TOS-SVJ").upper().partition("-")
+        cats = list(CATEGORY_INFO) if op == "havila" else DEFAULT_CATEGORIES
         sample = {"id": "SELFTEST", "routes": [{"from": frm, "to": to}], "dates": [day],
-                  "adults": 2, "categories": DEFAULT_CATEGORIES}
-        f = Fetcher()
+                  "adults": 2, "categories": cats, "operators": [op], "accessible": True}
+        f = HavilaFetcher() if op == "havila" else Fetcher()
         try:
-            voyages = fetch_all(f, [sample])
+            voyages = fetch_all({op: f}, [sample])
             hits = hits_for(sample, voyages)
         finally:
             f.close()
-        log(f"接口正常：{route_name(sample['routes'][0])} {day} 请求 {f.requests_made} 次，"
+        log(f"接口正常：{OPERATORS[op]} {route_name(sample['routes'][0])} {day} 请求 {f.requests_made} 次，"
             f"返回航次 {sum(len(v) for v in voyages.values())} 个，可订 {len(hits)} 项")
         for h in hits:
-            log(f"  {h['cat']} {h['time']} {h['price']} NOK")
+            log(f"  {h['cat']} {h.get('code', '')} {h['time']} {h['price']} NOK {h.get('label', '')}")
         return
 
     check(customers)

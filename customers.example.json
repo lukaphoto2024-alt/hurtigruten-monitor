@@ -3,6 +3,7 @@
     {
       "id": "C001",
       "note": "小红书 @某某，2026-12-10 下单，49.9 元",
+      "operators": ["hurtigruten", "havila"],
       "routes": [
         {"from": "TOS", "to": "SVJ"},
         {"from": "TOS", "to": "BOO"}
