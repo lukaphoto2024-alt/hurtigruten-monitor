@@ -118,7 +118,10 @@ BEIJING = dt.timezone(dt.timedelta(hours=8))
 # 这样不依赖 GitHub 定时准点（高峰期常晚 10~30 分钟甚至漏跑），定时只负责“接力”启动下一段。
 CHECK_INTERVAL_MIN = float(os.environ.get("CHECK_INTERVAL_MIN") or 5)
 LOOP_MINUTES = float(os.environ.get("LOOP_MINUTES") or 0)  # 0 = 只查一次
-REPORT_HOUR = int(os.environ.get("REPORT_HOUR") or 9)  # 每天北京时间几点后发“监控正常”日报
+REPORT_HOUR = int(os.environ.get("REPORT_HOUR") or 9)
+# 给客户的定时报告夜里不发（北京时间 23:00–08:00），有票提醒随时发
+QUIET_START = int(os.environ.get("QUIET_START") or 23)
+QUIET_END = int(os.environ.get("QUIET_END") or 8)  # 每天北京时间几点后发“监控正常”日报
 # 日报里的对照查询：查热门航线未来四周，正常情况总能查到航次；查到 0 个说明接口可能坏了
 CANARY = {"hurtigruten": ("TOS", "SVJ"), "havila": ("TOS", "SVJ")}
 
@@ -442,6 +445,7 @@ def hits_for(c, voyages):
     for op in c["operators"]:
         for r in c["routes"]:
             name = route_name(r)
+            zh = zh_short(r)
             if op == "havila":
                 for v in voyages.get((op, r["from"], r["to"], c["adults"], False), []):
                     if v["date"] not in wanted_dates:
@@ -449,7 +453,7 @@ def hits_for(c, voyages):
                     for cp in v["cats"]:
                         if cp["cat"] not in wanted_cats or (cp["accessible"] and not c.get("accessible")):
                             continue
-                        hits.append({"op": op, "route": name, "date": v["date"], "time": v["time"],
+                        hits.append({"op": op, "route": name, "zh": zh, "date": v["date"], "time": v["time"],
                                      "ship": v["ship"], "arrive": v["arrive"], "cat": cp["cat"],
                                      "code": cp["code"], "label": cp["label"], "price": cp["price"],
                                      "left": cp["count"]})
@@ -459,7 +463,7 @@ def hits_for(c, voyages):
                     day, hhmm = local_time(v["departureDateTime"])
                     if day not in wanted_dates:
                         continue
-                    base = {"op": op, "route": name, "date": day, "time": hhmm,
+                    base = {"op": op, "route": name, "zh": zh, "date": day, "time": hhmm,
                             "ship": v.get("shipName", ""), "arrive": " ".join(local_time(v["arrivalDateTime"]))}
                     if deck:
                         if "DECK" in wanted_cats and v.get("price") is not None:
@@ -595,15 +599,39 @@ BOOKING_HELP = {
 }
 
 
+def booking_steps(hits, c):
+    """订票直达：官网搜索页的链接 + 打开后照着填的几步（官网搜索结果不带网址参数，没法一键直达具体航次）。"""
+    out = []
+    for o in OPERATORS:
+        hs = [h for h in hits if h.get("op", "hurtigruten") == o]
+        if not hs:
+            continue
+        h = hs[0]
+        r = next((r for r in c["routes"] if zh_short(r) == h.get("zh")), c["routes"][0])
+        d = dt.date.fromisoformat(h["date"]).strftime("%d/%m/%Y")
+        frm, to = PORTS.get(r["from"], (r["from"],))[0], PORTS.get(r["to"], (r["to"],))[0]
+        if o == "hurtigruten":
+            out.append(f"👉 海达路德订票：{SEARCH_PAGE}\n"
+                       f"   打开后：Fra havn 选 {frm} → Til havn 选 {to} → Avreise 选 {d} → "
+                       f"点“Jeg vil bestille en lugar”（要舱位）或“Jeg vil ikke bestille en lugar”（大厅座位）→ "
+                       f"Voksne 填 {c['adults']} → 点“Se tilgjengelighet og priser”，找 {h['time']} 出发那班")
+        else:
+            out.append(f"👉 Havila 订票：{HAVILA_BOOK_PAGE}\n"
+                       f"   打开后点 Book，From 选 {frm} → To 选 {to} → 日期选 {d}，{c['adults']} Adults → Search，"
+                       f"找 {h['time']} 出发那班（以官网实际页面为准）")
+    return "\n\n".join(out)
+
+
 def alert_text(c, new):
     best = new[0]
     short = (best.get("label") or CATEGORY_INFO.get(best["cat"], (best["cat"],))[0]).split("（")[0]
-    title = f"【有票】{best['route']} {best['date'][5:]} {short} {best['price']}NOK"
+    op_short = {"hurtigruten": "海达路德", "havila": "Havila"}.get(best.get("op"), "")
+    # 标题放最前面、最醒目：推送下拉栏一眼就能看出“有票了”
+    title = f"🎉有票！快去订｜{op_short} {best.get('zh', best['route'])} {best['date'][5:]} {short} {best['price']}NOK"
     ops = [o for o in OPERATORS if any(h.get("op", "hurtigruten") == o for h in new)]
-    links = "\n".join(BOOKING_HELP[o][0] for o in ops)
     tips = "".join(BOOKING_HELP[o][1] for o in ops)
-    body = (f"监控到可订舱位（{c['adults']} 人）：\n\n" + describe(new, c["adults"]) +
-            "\n\n请尽快到官网下单（余票可能很快被订走）：\n" + links +
+    body = ("⚡ 请尽快下单，余票可能几分钟内就被订走！\n\n" + booking_steps(new, c) +
+            f"\n\n监控到可订（{c['adults']} 人）：\n\n" + describe(new, c["adults"]) +
             "\n\n提示：" + tips +
             "\n\n—— 本提醒由余票监控自动发送，只提醒不下单，不保证一定能订到。")
     return title, body
@@ -667,34 +695,47 @@ def _plan_text(c):
             f"• 监控截止：{c['expires']}")
 
 
-def _current_text(hits, adults):
+def _current_text(hits, c):
     if not hits:
         return "目前官网上还没有符合条件的余票，我们会继续盯着，一有票马上提醒你。"
-    return f"目前官网上可订的有 {len(hits)} 项：\n\n" + describe(hits[:8], adults) + \
-        ("\n\n……（更多略）" if len(hits) > 8 else "")
+    return (f"目前官网上可订的有 {len(hits)} 项，请尽快下单：\n\n" + booking_steps(hits, c) + "\n\n" +
+            describe(hits[:8], c["adults"]) + ("\n\n……（更多略）" if len(hits) > 8 else ""))
 
 
 def welcome_text(c, hits):
-    title = f"【已开始监控】{zh_short(c['routes'][0])} {c['dates'][0][5:]}"
+    title = f"📌已开始监控｜{_trip(c)}"
     body = ("你好！你的挪威邮轮余票监控已经开始运行，详情如下：\n\n" + _plan_text(c) +
-            "\n\n" + _current_text(hits, c["adults"]) +
-            "\n\n之后：\n• 一有符合条件的余票，会第一时间发【有票】提醒\n"
-            f"• 每天北京时间 {REPORT_HOUR} 点左右发一封【监控日报】，告诉你当天查了多少次、当前余票情况"
-            "\n\n—— 本服务只查询和提醒，不代下单，不保证一定能订到。")
+            "\n\n" + _current_text(hits, c) +
+            "\n\n之后：\n• 一有符合条件的余票，会第一时间发“🎉有票！”提醒\n"
+            + (f"• 每 {report_hours(c):g} 小时发一次监控报告（夜里 {QUIET_START}:00–{QUIET_END}:00 不打扰），"
+               "标题直接写“有余票”或“暂无余票”，告诉你查了多少次、当前余票情况"
+               if report_hours(c) else "")
+            + "\n\n—— 本服务只查询和提醒，不代下单，不保证一定能订到。")
     return title, body
 
 
+def _trip(c):
+    more = f"等{len(c['routes'])}段" if len(c["routes"]) > 1 else ""
+    return f"{zh_short(c['routes'][0])}{more} {c['dates'][0][5:]}"
+
+
 def customer_daily_text(c, st, hits, now):
-    title = f"【监控日报】{now:%m-%d} {zh_short(c['routes'][0])} 监控中"
-    body = (f"截至北京时间 {now:%m-%d %H:%M}，过去一天我们查询了官网 {st.get('checks', 0)} 次，"
-            f"监控一切正常。\n\n" + _current_text(hits, c["adults"]) +
-            f"\n\n累计已发【有票】提醒 {st.get('alerts', 0)} 次。\n\n你的监控设置：\n" + _plan_text(c) +
+    n = st.get("checks", 0)
+    if hits:
+        title = f"✅现在有余票｜{_trip(c)} 可订{len(hits)}项"
+    else:
+        title = f"⏳暂无余票·监控中｜{_trip(c)} 已查{n}次"
+    since = st.get("last_report_at")
+    span = "自上次报告以来" if since else "到目前"
+    body = (f"截至北京时间 {now:%m-%d %H:%M}，{span}我们查询了官网 {n} 次，"
+            f"监控一切正常。\n\n" + _current_text(hits, c) +
+            f"\n\n累计已发有票提醒 {st.get('alerts', 0)} 次。\n\n你的监控设置：\n" + _plan_text(c) +
             "\n\n—— 本服务只查询和提醒，不代下单，不保证一定能订到。")
     return title, body
 
 
 def end_text(c, paused):
-    title = f"【监控已结束】{zh_short(c['routes'][0])} {c['dates'][0][5:]}"
+    title = f"🔚监控已结束｜{_trip(c)}"
     why = "已按你的要求停止监控。" if paused else "出发日期已过 / 服务已到期，监控自动结束。"
     return title, f"你好！{why}\n\n" + _plan_text(c) + "\n\n感谢使用，祝旅途愉快！"
 
@@ -708,14 +749,32 @@ def customer_notices(c, st, hits, now, daily):
         ok, _ = notify(c["id"], c.get("notify", {}), *welcome_text(c, hits))
         if ok:
             st["welcomed"] = today
-            st["last_daily"] = today  # 当天已发确认，日报从第二天开始
+            st["last_report_at"] = now.isoformat(timespec="seconds")  # 报告从确认后开始计时
             st["checks"] = 0
-    elif (st.get("welcomed") and c.get("daily_report", True) and now.hour >= REPORT_HOUR
-          and st.get("last_daily") != today):
+    elif st.get("welcomed") and report_due(c, st, now):
         ok, _ = notify(c["id"], c.get("notify", {}), *customer_daily_text(c, st, hits, now))
         if ok:
-            st["last_daily"] = today
+            st["last_report_at"] = now.isoformat(timespec="seconds")
             st["checks"] = 0
+
+
+def report_hours(c):
+    """客户要几小时收一次监控报告：report_hours（如 3、6、12、24），0 = 不发。"""
+    if "report_hours" in c:
+        return float(c["report_hours"] or 0)
+    return 24.0 if c.get("daily_report", True) else 0.0
+
+
+def report_due(c, st, now):
+    hours = report_hours(c)
+    if not hours:
+        return False
+    if QUIET_START <= now.hour or now.hour < QUIET_END:  # 夜里不打扰（有票提醒不受影响）
+        return False
+    last = st.get("last_report_at") or (st.get("welcomed") and f"{st['welcomed']}T{QUIET_END:02d}:00:00+08:00")
+    if not last:
+        return True
+    return (now - dt.datetime.fromisoformat(last)).total_seconds() >= hours * 3600 - 300
 
 
 def daily_report(state, customers, active, failed):
