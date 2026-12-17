@@ -643,13 +643,86 @@ def canary(op):
         f.close()
 
 
+def zh_route(r):
+    def n(code):
+        no, zh = PORTS.get(code, (code, ""))
+        return f"{zh.split('（')[0]} {no}".strip()
+    return f"{n(r['from'])} → {n(r['to'])}"
+
+
+def zh_short(r):
+    n = lambda code: PORTS.get(code, ("", code))[1].split("（")[0] or code  # noqa: E731
+    return f"{n(r['from'])}→{n(r['to'])}"
+
+
+def _plan_text(c):
+    ops = "、".join(OPERATORS[o] for o in c["operators"])
+    cats = "、".join(CATEGORY_INFO.get(x, (x,))[0].split("（")[0] for x in c["categories"])
+    return (f"• 航线：{'、'.join(zh_route(r) for r in c['routes'])}\n"
+            f"• 出发日期（挪威当地）：{'、'.join(c['dates'])}\n"
+            f"• 公司：{ops}\n"
+            f"• 人数：{c['adults']} 人同住一间\n"
+            f"• 舱型：{cats}\n"
+            f"• 查询频率：每 {CHECK_INTERVAL_MIN:g} 分钟查一次官网，全天 24 小时\n"
+            f"• 监控截止：{c['expires']}")
+
+
+def _current_text(hits, adults):
+    if not hits:
+        return "目前官网上还没有符合条件的余票，我们会继续盯着，一有票马上提醒你。"
+    return f"目前官网上可订的有 {len(hits)} 项：\n\n" + describe(hits[:8], adults) + \
+        ("\n\n……（更多略）" if len(hits) > 8 else "")
+
+
+def welcome_text(c, hits):
+    title = f"【已开始监控】{zh_short(c['routes'][0])} {c['dates'][0][5:]}"
+    body = ("你好！你的挪威邮轮余票监控已经开始运行，详情如下：\n\n" + _plan_text(c) +
+            "\n\n" + _current_text(hits, c["adults"]) +
+            "\n\n之后：\n• 一有符合条件的余票，会第一时间发【有票】提醒\n"
+            f"• 每天北京时间 {REPORT_HOUR} 点左右发一封【监控日报】，告诉你当天查了多少次、当前余票情况"
+            "\n\n—— 本服务只查询和提醒，不代下单，不保证一定能订到。")
+    return title, body
+
+
+def customer_daily_text(c, st, hits, now):
+    title = f"【监控日报】{now:%m-%d} {zh_short(c['routes'][0])} 监控中"
+    body = (f"截至北京时间 {now:%m-%d %H:%M}，过去一天我们查询了官网 {st.get('checks', 0)} 次，"
+            f"监控一切正常。\n\n" + _current_text(hits, c["adults"]) +
+            f"\n\n累计已发【有票】提醒 {st.get('alerts', 0)} 次。\n\n你的监控设置：\n" + _plan_text(c) +
+            "\n\n—— 本服务只查询和提醒，不代下单，不保证一定能订到。")
+    return title, body
+
+
+def end_text(c, paused):
+    title = f"【监控已结束】{zh_short(c['routes'][0])} {c['dates'][0][5:]}"
+    why = "已按你的要求停止监控。" if paused else "出发日期已过 / 服务已到期，监控自动结束。"
+    return title, f"你好！{why}\n\n" + _plan_text(c) + "\n\n感谢使用，祝旅途愉快！"
+
+
+def customer_notices(c, st, hits, now, daily):
+    """给客户的确认邮件（daily=False）和日报（daily=True）：让客户随时知道监控在跑，不是黑盒。发送失败下一轮再试。"""
+    today = now.date().isoformat()
+    if not daily:
+        if st.get("welcomed"):
+            return
+        ok, _ = notify(c["id"], c.get("notify", {}), *welcome_text(c, hits))
+        if ok:
+            st["welcomed"] = today
+            st["last_daily"] = today  # 当天已发确认，日报从第二天开始
+            st["checks"] = 0
+    elif (st.get("welcomed") and c.get("daily_report", True) and now.hour >= REPORT_HOUR
+          and st.get("last_daily") != today):
+        ok, _ = notify(c["id"], c.get("notify", {}), *customer_daily_text(c, st, hits, now))
+        if ok:
+            st["last_daily"] = today
+            st["checks"] = 0
+
+
 def daily_report(state, customers, active, failed):
     """每天发一次“监控正常运行”日报给管理员。哪天没收到，就说明定时任务停了或整个流程崩了。"""
     now = dt.datetime.now(BEIJING)
     if now.hour < REPORT_HOUR or state.get("last_report") == now.date().isoformat():
         return
-    if os.environ.get("GITHUB_EVENT_NAME", "schedule") != "schedule":
-        return  # 手动运行不算
     runs = state.get("runs_since_report", 0)
     since = state.get("last_report_at")
     lines = [f"北京时间 {now:%m-%d %H:%M}，监控中客户 {len(active)} 个（共 {len(customers)} 个）。"]
@@ -687,6 +760,13 @@ def check(customers):
     cstate = state.setdefault("customers", {})
     active = [c for c in customers if is_active(c, today)]
     log(f"客户 {len(customers)} 个，监控中 {len(active)} 个")
+    # 发过“已开始监控”、现在停了（暂停/到期）的客户：发一封“监控已结束”
+    for c in customers:
+        st = cstate.get(c["id"])
+        if st and st.get("welcomed") and c not in active:
+            ok, _ = notify(c["id"], c.get("notify", {}), *end_text(c, bool(c.get("paused"))))
+            if ok:
+                st["welcomed"] = None  # 以后恢复监控会重新发确认
     if not active:
         state.pop("crash_streak", None)
         save_state(state)
@@ -732,6 +812,11 @@ def check(customers):
         if not ops:
             continue
         hits = hits_for({**c, "operators": ops, "_multi": len(c["operators"]) > 1}, voyages)
+        st["checks"] = st.get("checks", 0) + 1
+        try:
+            customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=False)
+        except Exception as e:  # noqa: BLE001
+            log(f"[{cid}] 确认邮件发送出错：{type(e).__name__}")
         prev = st["seen"]
         new = [h for h in hits if hit_key(h) not in prev or (h["price"] or 0) < (prev[hit_key(h)] or 0)]
         log(f"[{cid}] 可订 {len(hits)} 项，新出现 {len(new)} 项")
@@ -754,6 +839,10 @@ def check(customers):
             # 这轮查询失败的公司，保留它之前的记录，免得恢复后重复提醒
             kept = {k: v for k, v in prev.items() if _key_op(k) in failed}
             st["seen"] = {**kept, **{hit_key(h): h["price"] for h in hits}}
+        try:
+            customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=True)
+        except Exception as e:  # noqa: BLE001
+            log(f"[{cid}] 日报发送出错：{type(e).__name__}")
 
     # 清理已删除客户的状态
     ids = {c["id"] for c in customers}
