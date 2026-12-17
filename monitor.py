@@ -119,8 +119,8 @@ BEIJING = dt.timezone(dt.timedelta(hours=8))
 CHECK_INTERVAL_MIN = float(os.environ.get("CHECK_INTERVAL_MIN") or 5)
 LOOP_MINUTES = float(os.environ.get("LOOP_MINUTES") or 0)  # 0 = 只查一次
 REPORT_HOUR = int(os.environ.get("REPORT_HOUR") or 9)  # 每天北京时间几点后发“监控正常”日报
-# 日报里的对照查询：查热门航线未来两周，正常情况总能查到航次；查到 0 个说明接口可能坏了
-CANARY = {"hurtigruten": ("BGO", "TRD"), "havila": ("TOS", "SVJ")}
+# 日报里的对照查询：查热门航线未来四周，正常情况总能查到航次；查到 0 个说明接口可能坏了
+CANARY = {"hurtigruten": ("TOS", "SVJ"), "havila": ("TOS", "SVJ")}
 
 
 def oslo_offset(day: dt.date) -> dt.timedelta:
@@ -632,7 +632,7 @@ def canary(op):
     frm, to = CANARY[op]
     first = dt.date.today() + dt.timedelta(days=3)
     sample = {"id": "CANARY", "routes": [{"from": frm, "to": to}], "adults": 2, "operators": [op],
-              "dates": [(first + dt.timedelta(days=i)).isoformat() for i in range(14)],
+              "dates": [(first + dt.timedelta(days=i)).isoformat() for i in range(28)],
               "categories": DEFAULT_CATEGORIES}
     f = HavilaFetcher() if op == "havila" else Fetcher()
     try:
@@ -666,7 +666,7 @@ def daily_report(state, customers, active, failed):
         frm, to = CANARY[op]
         status = "本轮查询失败" if op in failed else "正常"
         warn = " ⚠ 查不到任何航次，接口可能有变化，请跑一次 selftest 看看" if n == 0 or isinstance(n, str) else ""
-        lines.append(f"{OPERATORS[op]}：{status}；对照查询 {PORT_NAMES[frm]}→{PORT_NAMES[to]} 未来两周 {n} 个航次{warn}")
+        lines.append(f"{OPERATORS[op]}：{status}；对照查询 {PORT_NAMES[frm]}→{PORT_NAMES[to]} 未来四周 {n} 个航次{warn}")
     cst = state.get("customers", {})
     for c in active:
         st = cst.get(c["id"], {})
