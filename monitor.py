@@ -690,7 +690,7 @@ def check(customers):
     if not active:
         state.pop("crash_streak", None)
         save_state(state)
-        return True
+        return None  # 没有要监控的客户：循环也不用继续了
 
     # 两家公司分开查、分开记失败次数：一家官网出问题不影响另一家的客户
     voyages, failed = {}, set()
@@ -799,7 +799,10 @@ def run_loop():
     while True:
         n += 1
         log(f"===== 第 {n} 轮  {dt.datetime.now(BEIJING):%m-%d %H:%M:%S}（北京时间）")
-        all_ok = run_once() and all_ok
+        ok = run_once()
+        if ok is None:
+            break
+        all_ok = ok and all_ok
         next_at = start + n * interval + random.uniform(-20, 20)
         if not LOOP_MINUTES or next_at - start > LOOP_MINUTES * 60:
             break
