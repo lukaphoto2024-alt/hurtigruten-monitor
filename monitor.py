@@ -19,7 +19,7 @@
   python monitor.py test-notify C001   给某个客户的所有渠道发一条测试提醒
   python monitor.py test-notify admin  给管理员渠道发一条测试提醒
   python monitor.py list               列出客户（只打印编号和行程，不打印联系方式）
-  python monitor.py preview-mail [C001]  用编的余票把“有票提醒”和“监控报告”发到管理员邮箱看效果
+  python monitor.py preview-mail [C001]  用编的余票把“有票报警+详情”和“监控报告”发到管理员邮箱看效果
   python monitor.py selftest [参数]    用一个内置示例行程查一次官网，确认接口还能用（不发任何提醒）
                                        参数如 2027-02-07、BGO-TRD@2027-01-20、havila:TOS-SVJ@2027-01-11
 """
@@ -709,6 +709,19 @@ def _tickets_text(hits, c):
             ("\n\n💡 " + "".join(tips) if tips else ""))
 
 
+def alarm_text(c, new):
+    """有票时先发的短报警：标题不带 emoji、正文不带链接，
+    实测这种短纯文字在微信“QQ邮箱提醒”里能秒弹（2026-12-18）。详情紧跟着另发一封。"""
+    best = new[0]
+    route = best.get("zh", best["route"])
+    lows = [h["price"] for h in new if h.get("price") is not None]
+    title = f"有票了！{_md(best['date'])} {route} 快去订"
+    body = (f"发现 {_md(best['date'])} {best['time']} {route} 有可订舱位"
+            + (f"，最低 {min(lows)} NOK/人" if lows else "") + "。\n"
+            "请马上打开邮箱看下一封详情，尽快到官网下单。")
+    return title, body
+
+
 def alert_text(c, new, now=None):
     now = now or dt.datetime.now(BEIJING)
     best = new[0]
@@ -992,6 +1005,8 @@ def check(customers):
             if max_alerts and st["alerts"] >= max_alerts:
                 log(f"[{cid}] 已达提醒上限 {max_alerts} 次，不再发送")
             else:
+                # 先发短报警（保证微信弹出），再发带舱位和链接的详情
+                notify(cid, c.get("notify", {}), *alarm_text(c, new))
                 title, body = alert_text(c, new)
                 delivered, errors = notify(cid, c.get("notify", {}), title, body)
                 if delivered:
@@ -1127,8 +1142,11 @@ def main():
                  "ship": "MS Richard With", "arrive": f"{day} 18:30", "cat": "PolarOutside", "price": 2350}]
         hits = [h for h in hits if h["op"] in c["operators"]] or hits
         now = dt.datetime.now(BEIJING)
+        ok0, e0 = notify("admin", admin_channels(), *[("【预览】" + x if i == 0 else x)
+                                                      for i, x in enumerate(alarm_text(c, hits))])
         ok1, e1 = notify("admin", admin_channels(), *[("【预览】" + x if i == 0 else x)
                                                       for i, x in enumerate(alert_text(c, hits))])
+        ok1, e1 = ok0 and ok1, e0 + e1
         ok2, e2 = notify("admin", admin_channels(), *[("【预览】" + x if i == 0 else x) for i, x in enumerate(
             customer_daily_text(c, {"checks": 72, "alerts": 0, "reports": 2, "last_report_at": now.isoformat()},
                                 [], now))])
