@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: write
+  actions: write   # 自己接力开下一段（见最后一步）
 
 # 只有正常查询(check)排队接力；test-notify / selftest / list 各自立刻运行，不用等查询循环结束
 concurrency:
@@ -49,6 +50,7 @@ jobs:
           restore-keys: state-
 
       - name: Run monitor
+        id: run
         env:
           CUSTOMERS_JSON: ${{ secrets.CUSTOMERS_JSON }}
           ADMIN_NOTIFY: ${{ secrets.ADMIN_NOTIFY }}
@@ -80,3 +82,16 @@ jobs:
           git config user.email "monitor-bot@users.noreply.github.com"
           git add heartbeat.txt
           git diff --cached --quiet || (git commit -m "heartbeat" && git push)
+
+      # 接力：GitHub 的定时触发经常延迟好几个小时甚至不触发，所以有客户在监控时，
+      # 每段结束后自己开下一段（workflow_dispatch 是 GitHub 允许用自带令牌触发的）。
+      # 定时还留着当后备；两者撞上也没关系，同一时间只会有一段在跑、一段在排队。
+      # 想停：在 Actions 页面把这个工作流 Disable，接力会因为触发失败自然停下。
+      # 这一段出错退出时先等 10 分钟再接，免得反复出错时一分钟一轮。
+      - name: Relay next run
+        if: ${{ !cancelled() && (github.event.inputs.mode || 'check') == 'check' && steps.run.outputs.relay == 'yes' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ steps.run.outcome }}" != "success" ]; then sleep 600; fi
+          gh workflow run monitor.yml --repo "${{ github.repository }}" --ref main -f mode=check -f target=admin
