@@ -1078,6 +1078,14 @@ def run_once():
         return False
 
 
+def _mark_relay():
+    """有客户在监控：告诉工作流这一段结束后自己接着开下一段（GitHub 定时经常好几个小时不触发）。"""
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as f:
+            f.write("relay=yes\n")
+
+
 def run_loop():
     """循环查询直到 LOOP_MINUTES 用完。任何一轮出错都只告警、不退出，下一轮照常查。"""
     jitter = float(os.environ.get("JITTER_MAX_SECONDS") or 0)
@@ -1092,6 +1100,8 @@ def run_loop():
         ok = run_once()
         if ok is None:
             break
+        if n == 1:
+            _mark_relay()
         all_ok = ok and all_ok
         next_at = start + n * interval + random.uniform(-20, 20)
         if not LOOP_MINUTES or next_at - start > LOOP_MINUTES * 60:
