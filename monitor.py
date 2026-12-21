@@ -38,7 +38,7 @@ from pathlib import Path
 
 from incidents import QueryFailure, REASONS, RunHealth, category, gap_notice, incident
 from rounds import (RosterUnavailable, confirm_roster, current_roster, deliver_pending,
-                    destinations, plan, prune_pending, summary, track_round)
+                    destinations, plan, prune_pending, record_submission, summary, track_round)
 from safety import (StateReader, alert_channels as pinned_alert_channels, atomic_write,
                     checked_state, complete, operational_message,
                     record_round, report_subject, validate_ids)
@@ -776,15 +776,17 @@ def _tickets_text(hits, c):
 
 
 def alarm_text(c, new):
-    """有票时先发的短报警：标题不带 emoji、正文不带链接，
-    实测这种短纯文字在微信“QQ邮箱提醒”里能秒弹（2026-12-18）。详情紧跟着另发一封。"""
+    """One actionable departure. Do not advertise prices from another sailing."""
     best = new[0]
-    route = best.get("zh", best["route"])
-    lows = [h["price"] for h in new if h.get("price") is not None]
-    title = f"有票了！{_md(best['date'])} {route} 快去订"
-    body = (f"发现 {_md(best['date'])} {best['time']} {route} 有可订舱位"
-            + (f"，最低 {min(lows)} NOK/人" if lows else "") + "。\n"
-            "请打开邮箱查看对应的详情邮件，尽快到官网下单。")
+    route = best.get("zh") or best["route"]
+    operator = OP_SHORT.get(best.get("op", "hurtigruten"), "")
+    fields = ("op", "route", "date", "time", "ship")
+    prices = [h["price"] for h in new if h.get("price") is not None
+              and all(h.get(field) == best.get(field) for field in fields)]
+    title = f"有票了！{_md(best['date'])} {route} {operator} {best['time']}"
+    price = f"本班匹配项最低 {min(prices)} NOK/人。" if prices else "价格以官网为准。"
+    body = (f"{operator} {_md(best['date'])} {best['time']}（挪威当地时间）{route} 有余票。{price}\n"
+            "请尽快到官网下单，舱位和操作步骤见详情邮件。")
     return title, body
 
 
@@ -1096,12 +1098,11 @@ def check(customers, snapshot=None, health=None):
             service_alert(f"【监控恢复】{OPERATORS[op]} 查询已恢复正常",
                           f"此前连续失败 {state[key]} 轮，本轮已完成查询。")
         state[key] = 0
+    queries_finished = time.monotonic()
     # Never use a previous checkout after an outage or send matches from a superseded plan.
     if snapshot is not None:
         confirm_roster(snapshot, _fetch_main_roster)
-    end_notices(customers, active_ids, cstate)
-    if state.pop("roster_failures", 0):
-        service_alert("【监控恢复】清单同步已恢复", "已重新确认清单版本。查询状态以当轮结果为准。")
+    roster_recovered = state.pop("roster_failures", 0)
     requested = {op for c in active for op in c["operators"]}
     outcome = "failed" if failed and failed == requested else ("partial" if failed else "complete")
     stats = track_round(state, started, CHECK_INTERVAL_MIN, outcome)
@@ -1111,6 +1112,7 @@ def check(customers, snapshot=None, health=None):
     if not failed:
         state["last_ok"] = checked_at
 
+    batches = []
     for c in active:
         cid = c["id"]
         ops = [o for o in c["operators"] if o not in failed]
@@ -1122,39 +1124,56 @@ def check(customers, snapshot=None, health=None):
         full = complete(c["operators"], failed)
         if full:
             st["checks"] = st.get("checks", 0) + 1
-        try:
-            if full:
-                customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=False)
-        except Exception as e:  # noqa: BLE001
-            log(f"[client] 确认邮件发送出错：{type(e).__name__}")
         latest = {hit_key(h): h["price"] for h in hits}
         targets = destinations(c.get("notify", {}))
         plan(st, latest, failed, _key_op, targets, c.get("max_alerts") or 0)
 
-        def send_part(leg, keys, channel):
-            selected = set(keys)
-            offers = [h for h in hits if hit_key(h) in selected]
-            try:
-                message = alarm_text(c, offers) if leg == "short" else alert_text(c, offers)
-                ok, _ = notify(cid, channel, *message)
-                return ok
-            except Exception as exc:
-                log(f"[client] 提醒生成或发送失败：{type(exc).__name__}")
-                return False
+        batches.append((c, st, hits, full, latest, targets))
 
-        warn = deliver_pending(st, latest, targets, send_part, lambda: save_state(state), stats, checked_at)
+    # Priority is global, not per customer: a slow detail or report must not delay
+    # the next customer's first alert. The callbacks are consumed synchronously.
+    warn = False
+    for phase in ("short", "detail"):
+        for c, st, hits, full, latest, targets in batches:
+            if not st["pending"]:
+                continue
+            cid = c["id"]
+
+            def send_part(leg, keys, channel, c=c, cid=cid, hits=hits):
+                selected = set(keys)
+                offers = [h for h in hits if hit_key(h) in selected]
+                try:
+                    message = alarm_text(c, offers) if leg == "short" else alert_text(c, offers)
+                    ok, _ = notify(cid, channel, *message)
+                except Exception as exc:
+                    log(f"[client] 提醒生成或发送失败：{type(exc).__name__}")
+                    ok = False
+                if "email" in channel:
+                    record_submission(stats, leg, ok, time.monotonic() - queries_finished)
+                return ok
+
+            warn |= deliver_pending(st, latest, targets, send_part, lambda: save_state(state),
+                                    stats, checked_at, phase=phase)
+
+    end_notices(customers, active_ids, cstate)
+    if roster_recovered:
+        service_alert("【监控恢复】清单同步已恢复", "已重新确认清单版本。查询状态以当轮结果为准。")
+    for c, st, hits, full, _, targets in batches:
         if hits and not targets:
             st["missing_target"] = st.get("missing_target", 0) + 1
-            warn = st["missing_target"] == 1 or st["missing_target"] % FAIL_ALERT_EVERY == 0
+            warn |= st["missing_target"] == 1 or st["missing_target"] % FAIL_ALERT_EVERY == 0
         else:
             st.pop("missing_target", None)
-        if warn:
-            service_alert("【发送失败】有余票提醒未能投递", "请核查发信服务和渠道。仍符合条件时只补发未成功的部分。")
-        try:
-            if full:
-                customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=True)
-        except Exception as e:  # noqa: BLE001
-            log(f"[client] 日报发送出错：{type(e).__name__}")
+    if warn:
+        service_alert("【发送失败】有余票提醒未能投递", "请核查发信服务和渠道。仍符合条件时只补发未成功的部分。")
+    for c, st, hits, full, _, _ in batches:
+        if not full:
+            continue
+        for daily in (False, True):
+            try:
+                customer_notices(c, st, hits, dt.datetime.now(BEIJING), daily=daily)
+            except Exception as exc:
+                log(f"[client] 常规邮件发送出错：{type(exc).__name__}")
 
     state.pop("crash_streak", None)
     save_state(state)
