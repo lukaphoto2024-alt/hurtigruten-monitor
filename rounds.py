@@ -67,6 +67,34 @@ def track_round(state, now, interval, result):
     return stats
 
 
+def record_submission(stats, leg, ok, seconds):
+    """Aggregate only: no addresses, identifiers, routes or per-offer timestamps."""
+    if leg not in ("short", "detail"):
+        raise ValueError("unknown message type")
+    totals = stats.setdefault("mail_timing", {}).setdefault(leg, {})
+    if not ok:
+        increment(totals, "failed")
+        return
+    elapsed = max(0, round(seconds * 1000))
+    increment(totals, "accepted")
+    totals["total_ms"] = totals.get("total_ms", 0) + elapsed
+    totals["max_ms"] = max(totals.get("max_ms", 0), elapsed)
+
+
+def timing_lines(stats):
+    data = stats.get("mail_timing", {})
+    if not data:
+        return []
+    lines = ["从本轮查询结束到邮件服务接受（含复核和排队；不代表收件或购票）："]
+    for leg, name in (("short", "短提醒"), ("detail", "详情")):
+        totals = data.get(leg, {})
+        accepted = totals.get("accepted", 0)
+        timing = (f"平均 {totals['total_ms'] / accepted / 1000:.1f} 秒，最慢 {totals['max_ms'] / 1000:.1f} 秒"
+                  if accepted else "暂无成功样本")
+        lines.append(f"{name}：接受 {accepted} 封，失败 {totals.get('failed', 0)} 次；{timing}")
+    return lines
+
+
 def summary(stats, pending, threshold):
     elapsed = stats.get("elapsed", 0)
     covered = stats.get("covered", 0)
@@ -91,6 +119,7 @@ def summary(stats, pending, threshold):
              f"待补发批次 {pending}",
              f"最长相邻检查间隔 {longest}；覆盖率仅估算已记录首末轮之间的时间，不代表连续有票或邮件到达。"]
     lines.extend(fault_lines(stats))
+    lines.extend(timing_lines(stats))
     return lines, problems
 
 
@@ -126,14 +155,19 @@ def plan(st, available, failed, source, targets, limit):
     return queue
 
 
-def deliver_pending(st, available, targets, send, persist, stats, when):
+def deliver_pending(st, available, targets, send, persist, stats, when, *, phase=None):
     """Send only unfinished parts of still-confirmed offers; checkpoint each outcome."""
+    # The short pass starts an attempt even if only the detail needs retrying.
+    # The detail pass uses that same attempt; never count it a second time.
+    if phase not in (None, "short", "detail"):
+        raise ValueError("unknown delivery phase")
     warn = False
     for batch in list(st["pending"]):
         if not all(key in available for key in batch["keys"]):
             continue  # Unknown source: wait for a complete observation of this batch.
-        batch["attempts"] += 1
-        for leg in ("short", "detail"):
+        if phase != "detail":
+            batch["attempts"] += 1
+        for leg in ((phase,) if phase else ("short", "detail")):
             for token, todo in list(batch["todo"].items()):
                 if leg not in todo:
                     continue
